@@ -1,0 +1,399 @@
+package com.github.tvbox.osc.player.danmu
+
+import android.graphics.Typeface
+import android.os.Build
+import android.text.TextUtils
+import android.view.View
+import com.github.tvbox.osc.player.MyVideoView
+import com.github.tvbox.osc.player.controller.PlayerControlApi
+import com.github.tvbox.osc.player.state.PlayState
+import com.github.tvbox.osc.util.LOG
+import com.github.tvbox.osc.util.PlayerUtils
+import master.flame.danmaku.danmaku.model.BaseDanmaku
+import master.flame.danmaku.danmaku.model.IDisplayer
+import master.flame.danmaku.danmaku.model.android.DanmakuContext
+import master.flame.danmaku.ui.widget.DanmakuView
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val DANMU_FONT_WEIGHT = 500
+private const val DANMU_MARGIN_DP = 12
+private const val DANMU_PLACEHOLDER_MAX_COUNT = 2
+private const val DANMU_PLACEHOLDER_MAX_RETRY = 2
+private const val DANMU_PLACEHOLDER_RETRY_BASE_MS = 3000L
+
+class DanmuLoadController(
+    private var videoView: MyVideoView?,
+    private val controller: PlayerControlApi?,
+    private val danmuView: DanmakuView?,
+) {
+
+    fun interface LoadCallback {
+        fun onFailed()
+    }
+
+    private val danmakuContext: DanmakuContext = DanmakuContext.create()
+
+    private val stuffer = DanmakuTextStuffer()
+
+    private val danmuTypeface: Typeface by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(Typeface.DEFAULT, DANMU_FONT_WEIGHT, false)
+        } else {
+            Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+    }
+
+    private val danmuMarginPx: Int by lazy {
+        val context = danmuView?.context ?: return@lazy DANMU_MARGIN_DP
+        PlayerUtils.dp2px(context, DANMU_MARGIN_DP.toFloat())
+    }
+    private val loadSeq = AtomicInteger()
+    private var executor: ExecutorService? = null
+    private var danmuText: String = ""
+    private var danmuTitle: String = ""
+    private var danmuEpisode: String = ""
+    private var startedSeq: Int = -1
+    private var pendingPrepare: Boolean = false
+    private var temporarilyClosed: Boolean = false
+    private var placeholderRetryCount: Int = 0
+
+    private var overlayHidden: Boolean = false
+    private var loadCallback: LoadCallback? = null
+
+    init {
+        danmakuContext.updateMethod = 0
+        videoView?.setDanmuView(danmuView)
+        applySettings(false)
+    }
+
+    fun setVideoView(videoView: MyVideoView?) {
+        this.videoView = videoView
+        if (videoView != null && danmuView != null) {
+            videoView.setDanmuView(danmuView)
+        }
+    }
+
+    fun applySettings(reload: Boolean) {
+        if (danmuView == null) return
+        if (!DanmakuPrefs.isEnabled()) {
+            releaseView()
+            controller?.setHasDanmu(!TextUtils.isEmpty(danmuText))
+            return
+        }
+        val look = DanmakuPrefs.look()
+        val filter = DanmakuPrefs.filter()
+        // 字号 / 不透明度 / 显示区域 / 密度 任一项为 0，等于整体关掉
+        if (look.size <= 0f || look.opacity <= 0f || look.area <= 0f || filter.density <= 0) {
+            releaseView()
+            controller?.setHasDanmu(!TextUtils.isEmpty(danmuText))
+            return
+        }
+        val rows = rowsFor(look)
+        val maxLines = HashMap<Int, Int>()
+        maxLines[BaseDanmaku.TYPE_FIX_TOP] = rows
+        maxLines[BaseDanmaku.TYPE_SCROLL_RL] = rows
+        maxLines[BaseDanmaku.TYPE_SCROLL_LR] = rows
+        // 底部弹幕走单独一条道，开关关掉就不给道
+        maxLines[BaseDanmaku.TYPE_FIX_BOTTOM] = if (filter.bottom) 1 else 0
+        danmakuContext.setMaximumLines(maxLines)
+            .setScrollSpeedFactor(speedFactor(look.speed))
+            .setDanmakuTransparency(look.opacity)
+            .setScaleTextSize(scaleFor(look))
+            .setTypeface(typefaceFor(look.fontWeight))
+        danmakuContext.setDanmakuStyle(IDisplayer.DANMAKU_STYLE_STROKEN, strokeWidthFor(look))
+            .setDanmakuMargin(danmuMarginPx)
+        danmakuContext.setCacheStuffer(stuffer, null)
+        if (reload && !TextUtils.isEmpty(danmuText) && DanmakuPrefs.isEnabled()) {
+            prepare(danmuText)
+        }
+    }
+
+    /** 显示区域换算成行数：可显示高度扣掉一行行高，再按行高等分。 */
+    private fun rowsFor(look: DanmakuPrefs.Look): Int {
+        val height = danmuView?.height ?: 0
+        if (height <= 0) return 4
+        val density = danmuView?.context?.resources?.displayMetrics?.density ?: 1f
+        val area = if (DanmakuPrefs.filter().avoidSubtitles) Math.min(look.area, 0.78f) else look.area
+        val usable = height * area
+        val lineHeight = look.size * density * 1.35f
+        if (lineHeight <= 0f) return 1
+        val rows = ((usable - lineHeight) / lineHeight).toInt()
+        return rows.coerceIn(1, 15)
+    }
+
+    /** Yumilo 的速度 1.0 是基准，越大越快；库这边是倍率，越大越慢。 */
+    private fun speedFactor(speed: Float): Float {
+        val safe = if (speed <= 0.05f) 0.05f else speed
+        return (1f / safe).coerceIn(0.66f, 3f)
+    }
+
+    /** 字号以 18sp 为基准换算成库的缩放系数。 */
+    private fun scaleFor(look: DanmakuPrefs.Look): Float {
+        val scale = look.size / 18f
+        return scale.coerceIn(0.2f, 2.5f)
+    }
+
+    private fun typefaceFor(weight: Int): Typeface {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return Typeface.create(Typeface.DEFAULT, weight.coerceIn(1, 1000), false)
+        }
+        return if (weight >= 50) {
+            Typeface.create("sans-serif-medium", Typeface.BOLD)
+        } else {
+            Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+    }
+
+    private fun strokeWidthFor(look: DanmakuPrefs.Look): Float {
+        // 0 到 100 的粗细换算成描边宽度，50 大约等于旧版 4f
+        return (1.5f + look.fontWeight * 0.05f).coerceIn(1.5f, 7f)
+    }
+
+    fun check(danmu: String?) {
+        check(danmu, "", "")
+    }
+
+    fun check(danmu: String?, title: String?, episode: String?) {
+        check(danmu, title, episode, null)
+    }
+
+    fun check(danmu: String?, title: String?, episode: String?, callback: LoadCallback?) {
+        loadCallback = callback
+        temporarilyClosed = false
+        placeholderRetryCount = 0
+        danmuText = if (danmu.isNullOrEmpty()) "" else danmu.trim { it <= ' ' }
+        danmuTitle = if (title.isNullOrEmpty()) "" else title
+        danmuEpisode = if (episode.isNullOrEmpty()) "" else episode
+        releaseView()
+        val hasDanmu = !TextUtils.isEmpty(danmuText)
+        controller?.setHasDanmu(hasDanmu)
+        if (!hasDanmu || !DanmakuPrefs.isEnabled()) {
+            setViewVisible(false)
+            return
+        }
+        setViewVisible(true)
+        if (!isVideoReady()) {
+            pendingPrepare = true
+            return
+        }
+        prepare(danmuText)
+    }
+
+    fun startIfReady() {
+        if (pendingPrepare && !TextUtils.isEmpty(danmuText) && DanmakuPrefs.isEnabled() && isVideoReady()) {
+            pendingPrepare = false
+            prepare(danmuText)
+            return
+        }
+        startIfReady(loadSeq.get())
+    }
+
+    fun reset() {
+        temporarilyClosed = false
+        placeholderRetryCount = 0
+        danmuText = ""
+        danmuTitle = ""
+        danmuEpisode = ""
+        pendingPrepare = false
+        loadCallback = null
+        loadSeq.incrementAndGet()
+        startedSeq = -1
+        controller?.setHasDanmu(false)
+        releaseView()
+    }
+
+    fun close() {
+        loadSeq.incrementAndGet()
+        startedSeq = -1
+        pendingPrepare = false
+        placeholderRetryCount = 0
+        releaseView()
+    }
+
+    fun toggle(): Boolean {
+        if (temporarilyClosed) {
+            temporarilyClosed = false
+            reloadForPlayback()
+            startIfReady()
+            return true
+        }
+        temporarilyClosed = true
+        close()
+        return false
+    }
+
+    fun reloadForPlayback() {
+        temporarilyClosed = false
+        loadSeq.incrementAndGet()
+        startedSeq = -1
+        placeholderRetryCount = 0
+        releaseView()
+        pendingPrepare = !TextUtils.isEmpty(danmuText) && DanmakuPrefs.isEnabled()
+    }
+
+    fun setOverlayHidden(hidden: Boolean) {
+        if (overlayHidden == hidden) return
+        overlayHidden = hidden
+        if (hidden) {
+            setViewVisible(false)
+        } else {
+            applyVisibility()
+        }
+    }
+
+    private fun applyVisibility() {
+        if (danmuView == null) return
+        setViewVisible(
+            DanmakuPrefs.isEnabled()
+                && !temporarilyClosed
+                && (!TextUtils.isEmpty(danmuText) || pendingPrepare || danmuView.isPrepared)
+        )
+    }
+
+    private fun setViewVisible(visible: Boolean) {
+        val view = danmuView ?: return
+        if (!visible) {
+            view.animate().cancel()
+            view.alpha = 1f
+        }
+        view.visibility = if (visible && !overlayHidden) View.VISIBLE else View.GONE
+    }
+
+    fun destroy() {
+        reset()
+        executor?.shutdownNow()
+        executor = null
+    }
+
+    private fun prepare(danmu: String) {
+        if (TextUtils.isEmpty(danmu)) return
+        pendingPrepare = false
+        val seq = loadSeq.incrementAndGet()
+        startedSeq = -1
+        LOG.i("echo-danmu load title: " + safeLog(danmuTitle) + ", episode: " + safeLog(danmuEpisode) + ", source: " + getSourceSummary(danmu))
+        var worker = executor
+        if (worker == null || worker.isShutdown) {
+            worker = Executors.newSingleThreadExecutor()
+            executor = worker
+        }
+        worker.execute {
+            val parser = Parser(danmu) { seq != loadSeq.get() }
+            if (seq != loadSeq.get()) return@execute
+            val danmuCount = parser.getDanmuCount()
+            LOG.i("echo-danmu parsed count: $danmuCount")
+            val view = danmuView ?: return@execute
+            view.post {
+                if (seq != loadSeq.get()) return@post
+                try {
+                    com.github.tvbox.osc.util.EchoLog.stage("danmu-prepare")
+                    view.release()
+                    videoView?.setDanmuView(view)
+                    if (danmuCount <= 0) {
+                        LOG.e("echo-danmu empty after parse")
+                        setViewVisible(false)
+                        notifyLoadFailed(seq)
+                        return@post
+                    }
+                    if (retryPlaceholderLoad(seq, danmu, danmuCount)) return@post
+                    placeholderRetryCount = 0
+                    view.prepare(parser, danmakuContext)
+                    clearLoadCallback(seq)
+                    setViewVisible(DanmakuPrefs.isEnabled())
+                    videoView?.startDanmuClock()
+                    startIfReady(seq)
+                    view.postDelayed({ startIfReady(seq) }, 300)
+                    view.postDelayed({ startIfReady(seq) }, 1000)
+                } catch (th: Throwable) {
+                    LOG.e("echo-danmu prepare error: " + th.message)
+                    setViewVisible(false)
+                    notifyLoadFailed(seq)
+                }
+            }
+        }
+    }
+
+    private fun retryPlaceholderLoad(seq: Int, danmu: String, count: Int): Boolean {
+        if (!danmu.startsWith("http")) return false
+        if (count > DANMU_PLACEHOLDER_MAX_COUNT) return false
+        if (placeholderRetryCount >= DANMU_PLACEHOLDER_MAX_RETRY) return false
+        val view = danmuView ?: return false
+        placeholderRetryCount++
+        val delayMs = DANMU_PLACEHOLDER_RETRY_BASE_MS * placeholderRetryCount
+        LOG.i("echo-danmu placeholder retry=$placeholderRetryCount delay=$delayMs count=$count")
+        view.postDelayed({
+            if (seq != loadSeq.get()) return@postDelayed
+            prepare(danmu)
+        }, delayMs)
+        return true
+    }
+
+    private fun clearLoadCallback(seq: Int) {
+        if (seq == loadSeq.get()) loadCallback = null
+    }
+
+    private fun notifyLoadFailed(seq: Int) {
+        if (seq != loadSeq.get() || loadCallback == null) return
+        val callback = loadCallback
+        loadCallback = null
+        callback?.onFailed()
+    }
+
+    private fun startIfReady(seq: Int) {
+        val view = videoView
+        val danmu = danmuView
+        if (seq != loadSeq.get()
+            || seq == startedSeq
+            || view == null
+            || !view.isPlaying
+            || danmu == null
+            || !danmu.isPrepared
+            || !DanmakuPrefs.isEnabled()
+        ) {
+            return
+        }
+        val position = view.currentPosition
+        try {
+            com.github.tvbox.osc.util.EchoLog.stage("danmu-start")
+            setViewVisible(true)
+            danmu.seekTo(position)
+            danmu.start(position)
+            view.startDanmuClock()
+            startedSeq = seq
+            LOG.i("echo-danmu start at: $position")
+        } catch (th: Throwable) {
+            // 弹幕是附加功能，出问题只关掉弹幕，绝不影响视频
+            LOG.e("DanmuLoadController", "danmu start failed, disabled for this session", th)
+            setViewVisible(false)
+            notifyLoadFailed(seq)
+        }
+    }
+
+    private fun isVideoReady(): Boolean {
+        val view = videoView ?: return false
+        val state = view.playState
+        return state == PlayState.PREPARED
+            || state == PlayState.BUFFERED
+            || state == PlayState.PLAYING
+    }
+
+    private fun releaseView() {
+        videoView?.stopDanmuClock()
+        val view = danmuView ?: return
+        try {
+            view.release()
+        } catch (th: Throwable) {
+            LOG.e("DanmuLoadController", "danmu view release failed", th)
+        }
+        setViewVisible(false)
+    }
+
+    private fun getSourceSummary(danmu: String?): String {
+        if (danmu.isNullOrEmpty()) return ""
+        if (danmu.startsWith("http") || danmu.startsWith("file")) return danmu
+        return "inline xml length=" + danmu.length
+    }
+
+    private fun safeLog(text: String?): String = if (text.isNullOrEmpty()) "" else text
+}
